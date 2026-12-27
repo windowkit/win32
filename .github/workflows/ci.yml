@@ -28,11 +28,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # No Node 20 leg, though `engines` admits it: node-gyp 13 runs on
-          # ^22.22.2 || ^24.15.0 || >=26 and nothing older, so a Node 20 leg
-          # would be testing the build tool's refusal rather than this code.
-          # A consumer on 20 gets the prebuild — one Node-API binary for every
-          # Node — or builds with the node-gyp their own npm bundles.
+          # No Node 20 leg here: node-gyp 13 runs on ^22.22.2 || ^24.15.0 ||
+          # >=26 and nothing older. A consumer on 20 gets the prebuild — one
+          # Node-API binary for every Node — which the `smoke` job loads there.
           - arch: x64
             runner: windows-latest
             node: 22
@@ -142,3 +140,21 @@ jobs:
           path: prebuilds/win32-${{ matrix.arch }}/win32.node
           if-no-files-found: error
           retention-days: 7
+
+  # The oldest Node `engines` admits, held to less than the tests: the prebuild,
+  # built on Node 22, loads there.
+  smoke:
+    name: smoke (20)
+    needs: prebuild
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+      - uses: actions/download-artifact@v8
+        with:
+          name: prebuild-win32-x64
+          path: prebuilds/win32-x64/
+      - run: npm ci
+      - run: node -e "require('./prebuilds/win32-x64/win32.node'); require('.')"
