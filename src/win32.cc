@@ -91,6 +91,10 @@ struct Window {
   // null for `none`. Read and written on the UI thread alone — WM_SETCURSOR
   // reads it, and `setCursor` writes it from a posted command.
   HCURSOR cursor = ::LoadCursorW(nullptr, IDC_ARROW);
+  // `cursor` again where it was made from a picture (`setCursorImage`), and
+  // so is this window's to destroy; null for one of the system's. Guarded by
+  // g_mutex, as `windowCursor` reads it from the JS thread.
+  HCURSOR picture = nullptr;
 };
 
 std::mutex g_mutex;
@@ -1279,10 +1283,166 @@ LPCWSTR CursorShape(const std::string& name) {
   return it == shapes.end() ? IDC_ARROW : it->second;
 }
 
+// The window's cursor from here on, on the UI thread. Shown at once where the
+// pointer is already over the client area — the move that changed what is
+// under it has been answered by then — and from then on on every
+// WM_SETCURSOR. A picture's cursor it replaces is destroyed.
+void SetWindowCursor(Window* window, HCURSOR cursor, bool fromPicture) {
+  HCURSOR old = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    old = window->picture;
+    window->picture = fromPicture ? cursor : nullptr;
+  }
+  window->cursor = cursor;
+  POINT at;
+  if (::GetCursorPos(&at) && ::WindowFromPoint(at) == window->hwnd) {
+    const LRESULT hit = ::SendMessageW(window->hwnd, WM_NCHITTEST, 0, MAKELPARAM(at.x, at.y));
+    if (hit == HTCLIENT) ::SetCursor(window->cursor);
+  }
+  if (old) ::DestroyCursor(old);
+}
+
+// A picture as a cursor: the colour a 32-bit DIB with its alpha, straight as
+// given, and a 1-bit mask set where the picture is clear, for what reads no
+// alpha.
+HCURSOR CreatePictureCursor(const std::vector<uint8_t>& rgba, int width, int height, int hotX,
+                            int hotY) {
+  BITMAPV5HEADER header = {};
+  header.bV5Size = sizeof(header);
+  header.bV5Width = width;
+  header.bV5Height = -height;  // top row first
+  header.bV5Planes = 1;
+  header.bV5BitCount = 32;
+  header.bV5Compression = BI_BITFIELDS;
+  header.bV5RedMask = 0x00FF0000;
+  header.bV5GreenMask = 0x0000FF00;
+  header.bV5BlueMask = 0x000000FF;
+  header.bV5AlphaMask = 0xFF000000;
+  void* bits = nullptr;
+  HDC screen = ::GetDC(nullptr);
+  HBITMAP color = ::CreateDIBSection(screen, reinterpret_cast<BITMAPINFO*>(&header),
+                                     DIB_RGB_COLORS, &bits, nullptr, 0);
+  ::ReleaseDC(nullptr, screen);
+  if (!color) return nullptr;
+
+  // rows of a 1-bit bitmap are padded to 16 bits
+  const int maskStride = ((width + 15) / 16) * 2;
+  std::vector<uint8_t> clear(static_cast<size_t>(maskStride) * height, 0);
+  uint8_t* out = static_cast<uint8_t*>(bits);
+  for (int y = 0; y < height; y++) {
+    for (int x = 0; x < width; x++) {
+      const size_t i = (static_cast<size_t>(y) * width + x) * 4;
+      out[i] = rgba[i + 2];
+      out[i + 1] = rgba[i + 1];
+      out[i + 2] = rgba[i];
+      out[i + 3] = rgba[i + 3];
+      if (!rgba[i + 3]) clear[y * maskStride + x / 8] |= static_cast<uint8_t>(0x80 >> (x % 8));
+    }
+  }
+  HBITMAP mask = ::CreateBitmap(width, height, 1, 1, clear.data());
+
+  ICONINFO info = {};
+  info.fIcon = FALSE;
+  info.xHotspot = hotX;
+  info.yHotspot = hotY;
+  info.hbmMask = mask;
+  info.hbmColor = color;
+  HCURSOR cursor = mask ? ::CreateIconIndirect(&info) : nullptr;
+  // the cursor has its own copies
+  ::DeleteObject(color);
+  if (mask) ::DeleteObject(mask);
+  return cursor;
+}
+
+// setCursorImage(windowId, rgba, width, height, hotX, hotY): a picture as the
+// cursor over the window's client area, in device pixels: straight-alpha RGBA,
+// top row first. It stands until the next setCursor or setCursorImage.
+Napi::Value SetCursorImage(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 4 || !info[0].IsNumber() || !info[1].IsTypedArray() || !info[2].IsNumber() ||
+      !info[3].IsNumber()) {
+    Napi::TypeError::New(env,
+                         "setCursorImage: expected (windowId, rgba, width, height, hotX, hotY)")
+        .ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  const int id = info[0].As<Napi::Number>().Int32Value();
+  Napi::TypedArray view = info[1].As<Napi::TypedArray>();
+  const int width = info[2].As<Napi::Number>().Int32Value();
+  const int height = info[3].As<Napi::Number>().Int32Value();
+  if (width < 1 || height < 1 || width > 1024 || height > 1024 ||
+      view.ByteLength() != static_cast<size_t>(width) * height * 4) {
+    Napi::RangeError::New(
+        env, "setCursorImage: rgba must be width * height * 4 bytes, each side 1 to 1024")
+        .ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  if (!LookupWindow(id)) return env.Undefined();
+  auto inside = [](const Napi::CallbackInfo& info, size_t at, int side) {
+    const int v = info.Length() > at && info[at].IsNumber()
+                      ? info[at].As<Napi::Number>().Int32Value()
+                      : 0;
+    return v < 0 ? 0 : v >= side ? side - 1 : v;
+  };
+  const int hotX = inside(info, 4, width);
+  const int hotY = inside(info, 5, height);
+  const uint8_t* bytes =
+      static_cast<const uint8_t*>(view.ArrayBuffer().Data()) + view.ByteOffset();
+  std::vector<uint8_t> pixels(bytes, bytes + view.ByteLength());
+  PostCommand([id, pixels = std::move(pixels), width, height, hotX, hotY]() {
+    Window* window = LookupWindow(id);
+    if (!window || !window->hwnd) return;
+    HCURSOR cursor = CreatePictureCursor(pixels, width, height, hotX, hotY);
+    if (cursor) SetWindowCursor(window, cursor, true);
+  });
+  return env.Undefined();
+}
+
+// windowCursor(windowId): the picture the window's cursor was made from, as
+// Windows has it — its size, hot spot and top-left pixel — or null where the
+// cursor is one of the system's. For tests.
+Napi::Value WindowCursor(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  Window* window = LookupWindow(info[0].As<Napi::Number>().Int32Value());
+  if (!window) return env.Null();
+  std::lock_guard<std::mutex> lock(g_mutex);
+  ICONINFO icon = {};
+  if (!window->picture || !::GetIconInfo(window->picture, &icon)) return env.Null();
+  BITMAP size = {};
+  ::GetObjectW(icon.hbmColor, sizeof(size), &size);
+  BITMAPINFO want = {};
+  want.bmiHeader.biSize = sizeof(want.bmiHeader);
+  want.bmiHeader.biWidth = size.bmWidth;
+  want.bmiHeader.biHeight = -size.bmHeight;
+  want.bmiHeader.biPlanes = 1;
+  want.bmiHeader.biBitCount = 32;
+  want.bmiHeader.biCompression = BI_RGB;
+  std::vector<uint8_t> bgra(static_cast<size_t>(size.bmWidth) * size.bmHeight * 4);
+  HDC screen = ::GetDC(nullptr);
+  ::GetDIBits(screen, icon.hbmColor, 0, size.bmHeight, bgra.data(), &want, DIB_RGB_COLORS);
+  ::ReleaseDC(nullptr, screen);
+  ::DeleteObject(icon.hbmColor);
+  ::DeleteObject(icon.hbmMask);
+
+  Napi::Object out = Napi::Object::New(env);
+  out.Set("width", static_cast<double>(size.bmWidth));
+  out.Set("height", static_cast<double>(size.bmHeight));
+  out.Set("hotX", static_cast<double>(icon.xHotspot));
+  out.Set("hotY", static_cast<double>(icon.yHotspot));
+  Napi::Array pixel = Napi::Array::New(env, 4);
+  if (bgra.size() >= 4) {
+    pixel.Set(0u, static_cast<double>(bgra[2]));
+    pixel.Set(1u, static_cast<double>(bgra[1]));
+    pixel.Set(2u, static_cast<double>(bgra[0]));
+    pixel.Set(3u, static_cast<double>(bgra[3]));
+  }
+  out.Set("pixel", pixel);
+  return out;
+}
+
 // setCursor(windowId, name): the cursor over the window's client area, by its
-// CSS name, `none` for none. Shown at once where the pointer is already over
-// the client area — the move that changed what is under it has been answered
-// by then — and from then on on every WM_SETCURSOR.
+// CSS name, `none` for none.
 Napi::Value SetCursorShape(const Napi::CallbackInfo& info) {
   const int id = info[0].As<Napi::Number>().Int32Value();
   if (!LookupWindow(id)) return info.Env().Undefined();
@@ -1292,11 +1452,8 @@ Napi::Value SetCursorShape(const Napi::CallbackInfo& info) {
   PostCommand([id, name]() {
     Window* window = LookupWindow(id);
     if (!window || !window->hwnd) return;
-    window->cursor = name == "none" ? nullptr : ::LoadCursorW(nullptr, CursorShape(name));
-    POINT at;
-    if (!::GetCursorPos(&at) || ::WindowFromPoint(at) != window->hwnd) return;
-    const LRESULT hit = ::SendMessageW(window->hwnd, WM_NCHITTEST, 0, MAKELPARAM(at.x, at.y));
-    if (hit == HTCLIENT) ::SetCursor(window->cursor);
+    HCURSOR cursor = name == "none" ? nullptr : ::LoadCursorW(nullptr, CursorShape(name));
+    SetWindowCursor(window, cursor, false);
   });
   return info.Env().Undefined();
 }
@@ -1343,9 +1500,12 @@ Napi::Value DestroyWindow_(const Napi::CallbackInfo& info) {
   // ever pushed.
   UiaWindowGone(windowId);
   HWND hwnd = window->hwnd;
+  HCURSOR picture = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     window->hwnd = nullptr;
+    picture = window->picture;
+    window->picture = nullptr;
   }
   if (window->surface) window->surface->Release();
   if (window->visual) window->visual->Release();
@@ -1353,8 +1513,9 @@ Napi::Value DestroyWindow_(const Napi::CallbackInfo& info) {
   window->surface = nullptr;
   window->visual = nullptr;
   window->target = nullptr;
-  PostCommand([hwnd]() {
+  PostCommand([hwnd, picture]() {
     if (hwnd) ::DestroyWindow(hwnd);
+    if (picture) ::DestroyCursor(picture);
   });
   return info.Env().Undefined();
 }
@@ -1490,6 +1651,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("resize", Napi::Function::New(env, Resize));
   exports.Set("setTitle", Napi::Function::New(env, SetTitle));
   exports.Set("setCursor", Napi::Function::New(env, SetCursorShape));
+  exports.Set("setCursorImage", Napi::Function::New(env, SetCursorImage));
+  exports.Set("windowCursor", Napi::Function::New(env, WindowCursor));
   exports.Set("resizeWindow", Napi::Function::New(env, ResizeWindow));
   exports.Set("moveWindow", Napi::Function::New(env, MoveWindow));
   exports.Set("windowState", Napi::Function::New(env, WindowState));
