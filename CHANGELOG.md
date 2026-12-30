@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.10](https://github.com/windowkit/win32/compare/v0.0.9...v0.0.10) (2026-12-30)
+
+
+### Features
+
+* setCursorImage shows a picture as a window's cursor ([#19](https://github.com/windowkit/win32/issues/19)) ([4a719c5](https://github.com/windowkit/win32/commit/4a719c5cd57730e047ec14da94fc27ff67c30f87))
+
 ## [0.0.9](https://github.com/windowkit/win32/compare/v0.0.8...v0.0.9) (2026-10-04)
 
 
